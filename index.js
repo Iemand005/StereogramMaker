@@ -11,8 +11,11 @@ void main() {
 const fragShader = `
 precision highp float;
 uniform vec2 iResolution;
-uniform sampler2D pattern;
+uniform sampler2D patternTexture;
 uniform sampler2D depthBuffer;
+uniform sampler2D depthImage;
+uniform float usePatternTexture;
+uniform float useDepthImage;
 uniform float frameSeed;
 varying vec2 vUv;
 
@@ -36,7 +39,9 @@ void main() {
         if (x < tileWidth) break;
         
         // Sample depth at the current tracing point
-        float d = texture2D(depthBuffer, vec2(x, y) / iResolution.xy).r;
+        float d = useDepthImage > 0.5
+            ? texture2D(depthImage, vec2(x, y) / iResolution.xy).r
+            : texture2D(depthBuffer, vec2(x, y) / iResolution.xy).r;
         
         // The jump
         x -= (tileWidth - d * maxDepthShift);
@@ -53,19 +58,25 @@ void main() {
     float anchorNoise = random(vec2(0.5, floor(y))); // floor(y) makes it blocky noise
 
     if (isAnchorZone && false) {
-        // Black background with noisy white pixels as anchors
         float brightness = (anchorNoise > 0.8) ? 1.0 : 0.0;
         gl_FragColor = vec4(vec3(brightness), 1.0);
     } else {
-        // Procedural noise pattern that changes every frame.
-        vec2 cell = floor(patternUV * vec2(256.0, 128.0));
-        float noise = random(cell + frameSeed * vec2(17.0, 31.0));
-        gl_FragColor = vec4(vec3(noise), 1.0);
+        if (usePatternTexture > 0.5) {
+            gl_FragColor = texture2D(patternTexture, patternUV);
+        } else {
+            vec2 cell = floor(patternUV * vec2(256.0, 128.0));
+            float noise = random(cell + frameSeed * vec2(17.0, 31.0));
+            gl_FragColor = vec4(vec3(noise), 1.0);
+        }
     }
 }
 `;
 
 let uploadDepthFrame = null;
+const stereogramState = {
+    patternSource: "texture",
+    depthSource: "image"
+};
 
 function init() {
     const canvas = document.getElementById('autostereogram');
@@ -74,6 +85,9 @@ function init() {
     if (!gl) return;
 
     const patternImage = document.getElementById("pattern-image");
+    const depthImage = document.getElementById("depth-image");
+    const patternSourceSelect = document.getElementById("pattern-source");
+    const depthSourceSelect = document.getElementById("depth-source");
 
     /**
      * @param {number} type 
@@ -114,20 +128,50 @@ function init() {
     const resLoc = gl.getUniformLocation(program, "iResolution");
     gl.uniform2f(resLoc, canvas.width, canvas.height);
     const frameSeedLoc = gl.getUniformLocation(program, "frameSeed");
+    const usePatternTextureLoc = gl.getUniformLocation(program, "usePatternTexture");
+    const useDepthImageLoc = gl.getUniformLocation(program, "useDepthImage");
 
+    let patternTexture = null;
+    let depthImageTexture = null;
     let depthTexture = null;
     let frameSeed = 0.0;
 
-    function ensureDepthTexture() {
-        if (depthTexture) return depthTexture;
-        depthTexture = gl.createTexture();
-        if (!depthTexture) throw new Error("Unable to create depth texture");
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, depthTexture);
+    function createTexture(unit) {
+        const texture = gl.createTexture();
+        if (!texture) throw new Error("Unable to create texture");
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        return texture;
+    }
+
+    function uploadImageTexture(img, existingTexture, unit) {
+        if (!(img instanceof HTMLImageElement)) return null;
+        const texture = existingTexture || createTexture(unit);
+
+        const upload = function () {
+            gl.activeTexture(gl.TEXTURE0 + unit);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+            draw();
+        };
+
+        if (img.complete && img.naturalWidth > 0) {
+            upload();
+        } else {
+            img.addEventListener("load", upload, { once: true });
+        }
+
+        return texture;
+    }
+
+    function ensureDepthTexture() {
+        if (depthTexture) return depthTexture;
+        depthTexture = createTexture(1);
         gl.texImage2D(
             gl.TEXTURE_2D,
             0,
@@ -168,32 +212,47 @@ function init() {
     };
 
     function loadTexture(img, index) {
-        if (!gl) return;
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); 
-        const tex = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE0 + index);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-
-        img.onload = function() {
-            gl.activeTexture(gl.TEXTURE0 + index);
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-            draw();
-        };
-        
-        return tex;
+        return uploadImageTexture(img, null, index);
     }
 
-    gl.uniform1i(gl.getUniformLocation(program, "pattern"), 0);
+    gl.uniform1i(gl.getUniformLocation(program, "patternTexture"), 0);
     gl.uniform1i(gl.getUniformLocation(program, "depthBuffer"), 1);
+    gl.uniform1i(gl.getUniformLocation(program, "depthImage"), 2);
 
-    if (!(patternImage instanceof HTMLImageElement)) return;
-    loadTexture(patternImage, 0);
+    stereogramState.patternSource =
+        patternSourceSelect instanceof HTMLSelectElement && patternSourceSelect.value === "generated"
+            ? "generated"
+            : "texture";
+    stereogramState.depthSource =
+        depthSourceSelect instanceof HTMLSelectElement && depthSourceSelect.value === "generated"
+            ? "generated"
+            : "image";
+    gl.uniform1f(usePatternTextureLoc, stereogramState.patternSource === "texture" ? 1.0 : 0.0);
+    gl.uniform1f(useDepthImageLoc, stereogramState.depthSource === "image" ? 1.0 : 0.0);
+
+    patternTexture = loadTexture(patternImage, 0);
+    depthImageTexture = loadTexture(depthImage, 2);
     ensureDepthTexture();
+
+    function syncModes() {
+        stereogramState.patternSource = patternSourceSelect instanceof HTMLSelectElement && patternSourceSelect.value === "generated"
+            ? "generated"
+            : "texture";
+        stereogramState.depthSource = depthSourceSelect instanceof HTMLSelectElement && depthSourceSelect.value === "generated"
+            ? "generated"
+            : "image";
+
+        gl.uniform1f(usePatternTextureLoc, stereogramState.patternSource === "texture" ? 1.0 : 0.0);
+        gl.uniform1f(useDepthImageLoc, stereogramState.depthSource === "image" ? 1.0 : 0.0);
+        draw();
+    }
+
+    if (patternSourceSelect instanceof HTMLSelectElement) {
+        patternSourceSelect.addEventListener("change", syncModes);
+    }
+    if (depthSourceSelect instanceof HTMLSelectElement) {
+        depthSourceSelect.addEventListener("change", syncModes);
+    }
 
     function draw() {
         if (!gl) return;
@@ -202,6 +261,8 @@ function init() {
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
+
+    syncModes();
 
 }
 

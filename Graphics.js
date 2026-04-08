@@ -315,7 +315,12 @@ Graphics3D.prototype.drawScene = function (programInfo, deltaTime) {
     gl.drawElements(gl.TRIANGLES, vertexCount, type, offset);
   }
 
-  if (this.renderTarget && typeof uploadDepthFrame === "function") {
+  if (
+    this.renderTarget &&
+    typeof uploadDepthFrame === "function" &&
+    typeof stereogramState !== "undefined" &&
+    stereogramState.depthSource === "generated"
+  ) {
     const pixels = new Uint8Array(this.renderTarget.width * this.renderTarget.height * 4);
     gl.readPixels(
       0,
